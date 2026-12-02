@@ -1,7 +1,7 @@
 ---
 title: "Analisis Estimasi Interval Kepercayaan Rata-Rata ISPU dan PM2.5 Menggunakan Bootstrap Resampling"
 author: "Kelompok7_RB"
-date: "2026-11-17"
+date: "2026-12-02"
 output: html_document
 ---
 
