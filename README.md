@@ -32,20 +32,23 @@ Proses analisis meliputi:
 ## 📂 Struktur Repo
 ```
 📁 tugas-besar-komputasi-statistik
-├── 📄 Laporan_7_RB.pdf
-├── 📊 Poster_7_RB.pdf
-├── 🎞 PPT_7_RB.pptx
-├── 📄 Video_7_RB.txt
-├── 📊 Diagram_Alir_7_RB
-├── 📄 tubes_komstat_bootstrap.Rmd
-└── 📘 README.md
+│
+├── README.md
+│
+└── Tugas Besar/
+    ├── CodeR_7_RB.Rmd
+    ├── indonesia_kualitas_udara_ispu_enriched.csv
+    ├── Laporan_7_RB.docx
+    ├── Poster_7_RB.pdf
+    ├── PPT_7_RB.pptx
+    └── Video_7_RB.mp4
 ```
 
 ---
 
 ## 🎥 Video Presentasi
 Untuk penjelasan lebih interaktif, silakan tonton video presentasi kami di sini:
-👉 []
+👉 [Video_7_RB.mp4](Tugas%20Besar/Video_7_RB.mp4)
 
 ---
 
