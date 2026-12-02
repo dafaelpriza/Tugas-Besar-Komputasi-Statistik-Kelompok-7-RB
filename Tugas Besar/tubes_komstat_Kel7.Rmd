@@ -1,0 +1,551 @@
+---
+title: "Analisis Estimasi Interval Kepercayaan Rata-Rata ISPU dan PM2.5 Menggunakan Bootstrap Resampling"
+author: "Kelompok7_RB"
+date: "2026-11-17"
+output: html_document
+---
+
+```{r}
+library(tidyr)
+library(readr)
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(boot)
+```
+
+
+```{r}
+df <- read_csv("indonesia_kualitas_udara_ispu_enriched.csv",  # taruh CSV di folder yang sama dengan Rmd
+               show_col_types = FALSE)
+cat("Dimensi data awal:", dim(df))
+```
+
+## DATA CLEANING
+
+```{r}
+#1. Muat data & filter Sumatera Selatan dan Lampung
+d <- df %>%
+  filter(province %in% c("Sumatera Selatan", "Lampung")) %>%
+  select(station_record_id, observation_datetime, province,
+         monitoring_station_name,
+         pm25_concentration_ugm3, pm10_concentration_ugm3,
+         ispu_calculated_index, ispu_category,
+         wildfire_smoke_plume_flag)
+
+```
+
+```{r}
+#2. Missing value & duplikat 
+cat("Missing value:", sum(is.na(d)), "\n")
+cat("ID duplikat  :", sum(duplicated(d$station_record_id)), "\n")
+d <- d %>% distinct(station_record_id, .keep_all = TRUE)
+```
+
+```{r}
+#3. Konversi tipe data 
+d <- d %>%
+  mutate(observation_datetime = as.POSIXct(observation_datetime, tz = "UTC"),
+         bulan = month(observation_datetime),
+         province = factor(province, levels = c("Sumatera Selatan", "Lampung")),
+         ispu_category = factor(ispu_category,
+                                levels = c("Baik", "Sedang", "Tidak Sehat",
+                                           "Sangat Tidak Sehat", "Berbahaya")))
+print(table(d$province)) 
+
+```
+
+```{r}
+#4. Validasi logika & rentang nilai
+stopifnot(all(d$pm25_concentration_ugm3 <= d$pm10_concentration_ugm3))
+stopifnot(all(d$pm25_concentration_ugm3 > 0), all(d$ispu_calculated_index > 0))
+
+kategori_harapan <- cut(d$ispu_calculated_index,
+                        breaks = c(-Inf, 50, 100, 200, 300, Inf),
+                        labels = c("Baik", "Sedang", "Tidak Sehat",
+                                   "Sangat Tidak Sehat", "Berbahaya"))
+cat("Kategori ISPU tidak konsisten:",
+    sum(as.character(kategori_harapan) != as.character(d$ispu_category)), "\n")
+
+```
+
+```{r}
+ #5. Deteksi outlier (IQR) - dipertahankan, tidak dihapus 
+skewness <- function(x) mean((x - mean(x))^3) / (mean((x - mean(x))^2))^(3/2)
+cek_outlier <- function(x) {
+  q <- quantile(x, c(.25, .75)); iqr <- q[2] - q[1]
+  sum(x < q[1] - 1.5 * iqr | x > q[2] + 1.5 * iqr)
+}
+ringkas_outlier <- d %>%
+  group_by(province) %>%
+  summarise(outlier_pm25 = cek_outlier(pm25_concentration_ugm3),
+            skew_pm25    = round(skewness(pm25_concentration_ugm3), 2),
+            outlier_ispu = cek_outlier(ispu_calculated_index),
+            skew_ispu    = round(skewness(ispu_calculated_index), 2))
+print(ringkas_outlier)
+
+```
+
+```{r}
+#6. Statistik deskriptif
+deskriptif <- d %>%
+  group_by(province) %>%
+  summarise(across(c(pm25_concentration_ugm3, ispu_calculated_index),
+                   list(n = length, mean = mean, median = median, sd = sd,
+                        min = min, max = max),
+                   .names = "{.col}__{.fn}")) %>%
+  pivot_longer(-province, names_to = c("variabel", "statistik"),
+               names_sep = "__") %>%
+  pivot_wider(names_from = statistik, values_from = value)
+print(deskriptif)
+```
+
+```{r}
+#7. Simpan data bersih
+write_csv(d, "ispu_sumsel_lampung_clean.csv")
+```
+
+```{r}
+# ---- 8. Eksplorasi distribusi ---------------------------------------
+
+# --- A. Variabel PM2.5 ---
+print(
+  ggplot(d, aes(pm25_concentration_ugm3, fill = province)) +
+    geom_histogram(bins = 30, color = "white", alpha = .7,
+                   position = "identity") +
+    facet_wrap(~ province, scales = "free_y") +
+    labs(title = "Distribusi PM2.5: Sumatera Selatan vs Lampung",
+         x = expression(PM[2.5]~(mu*g/m^3)), y = "Frekuensi") +
+    theme(legend.position = "none")
+)
+
+print(
+  ggplot(d, aes(province, pm25_concentration_ugm3, fill = province)) +
+    geom_boxplot(alpha = .7) +
+    labs(title = "Boxplot PM2.5 per Provinsi", x = NULL,
+         y = expression(PM[2.5]~(mu*g/m^3))) +
+    theme(legend.position = "none")
+)
+
+for (p in levels(d$province)) {
+  cat("\nShapiro-Wilk PM2.5 -", p, "\n")
+  print(shapiro.test(d$pm25_concentration_ugm3[d$province == p]))
+}
+
+# --- B. Variabel ISPU ---
+print(
+  ggplot(d, aes(ispu_calculated_index, fill = province)) +
+    geom_histogram(bins = 30, color = "white", alpha = .7,
+                   position = "identity") +
+    facet_wrap(~ province, scales = "free_y") +
+    labs(title = "Distribusi ISPU: Sumatera Selatan vs Lampung",
+         x = "Indeks Standar Pencemar Udara (ISPU)", y = "Frekuensi") +
+    theme(legend.position = "none")
+)
+
+print(
+  ggplot(d, aes(province, ispu_calculated_index, fill = province)) +
+    geom_boxplot(alpha = .7) +
+    labs(title = "Boxplot ISPU per Provinsi", x = NULL,
+         y = "Indeks Standar Pencemar Udara (ISPU)") +
+    theme(legend.position = "none")
+)
+
+for (p in levels(d$province)) {
+  cat("\nShapiro-Wilk ISPU -", p, "\n")
+  print(shapiro.test(d$ispu_calculated_index[d$province == p]))
+}
+```
+
+```{r}
+# Q-Q Plot PM2.5 per Provinsi
+print(
+  ggplot(d, aes(sample = pm25_concentration_ugm3, color = province)) +
+    stat_qq(alpha = 0.7) +
+    stat_qq_line(color = "black", linetype = "dashed") +
+    facet_wrap(~ province, scales = "free_y") +
+    labs(title = "Normal Q-Q Plot PM2.5: Sumatera Selatan vs Lampung",
+         x = "Kuantil Teoretis (Normal)", y = "Kuantil Sampel") +
+    theme(legend.position = "none")
+)
+# (4) Rata-rata PM2.5 bulanan per provinsi, Januari-Oktober 2026
+ringkas_bulanan <- d %>%
+  group_by(province, bulan) %>%
+  summarise(mean_pm25 = mean(pm25_concentration_ugm3, na.rm = TRUE),
+            .groups = "drop")
+
+bulan_label <- c("Jan", "Feb", "Mar", "Apr", "Mei",
+                 "Jun", "Jul", "Agu", "Sep", "Okt")
+
+print(
+  ggplot(ringkas_bulanan, aes(x = bulan, y = mean_pm25, color = province)) +
+    geom_line(linewidth = 0.85) +
+    geom_point(size = 2.6) +
+    scale_x_continuous(breaks = 1:10, labels = bulan_label) +
+    scale_y_continuous(breaks = seq(40, 120, by = 20)) +
+    scale_color_manual(values = c("Sumatera Selatan" = "#D9822B",
+                                  "Lampung" = "#296EB4")) +
+    labs(x = NULL,
+         y = expression("Rata-rata " * PM[2.5] * " (" * mu * "g/m"^3 * ")"),
+         color = NULL) +
+    theme_classic() +
+    theme(
+      legend.position = "inside", legend.position.inside = c(0.15, 0.88),
+      legend.background = element_blank(),
+      legend.key = element_blank(),
+      legend.text = element_text(size = 10, color = "#222222"),
+      axis.line = element_line(color = "#333333", linewidth = 0.5),
+      axis.ticks = element_line(color = "#333333", linewidth = 0.5),
+      axis.text = element_text(color = "#222222", size = 10),
+      axis.title.y = element_text(color = "#222222", size = 10.5,
+                                  margin = margin(r = 8))
+    )
+)
+```
+
+## Bagian Bootstrap
+
+```{r}
+# BOOTSTRAP MANUAL (SATU SAMPEL, PER PROVINSI)
+set.seed(2026)
+B <- 10000
+boot_manual <- function(x, B, alpha = 0.05) {
+  n       <- length(x)
+  theta   <- mean(x)
+  theta_b <- replicate(B, mean(sample(x, n, replace = TRUE)))
+  list(theta_hat = theta, boot = theta_b,
+       se = sd(theta_b), bias = mean(theta_b) - theta,
+       percentile = unname(quantile(theta_b, c(alpha/2, 1 - alpha/2))),
+       basic = unname(2 * theta - quantile(theta_b, c(1 - alpha/2, alpha/2))))
+}
+
+for (p in levels(d$province)) {
+  x <- d$pm25_concentration_ugm3[d$province == p]
+  r <- boot_manual(x, B)
+  cat("\n[Manual] PM2.5 -", p, "\n")
+  cat(" Mean:", round(r$theta_hat, 3), "| SE:", round(r$se, 3),
+      "| Bias:", round(r$bias, 4), "\n")
+  cat(" Percentile:", round(r$percentile, 3), "\n")
+  cat(" Basic     :", round(r$basic, 3), "\n")
+}
+```
+
+```{r}
+# BOOTSTRAP MANUAL DUA SAMPEL: SELISIH RATA-RATA
+set.seed(2026)
+# (Sumsel - Lampung). Tiap provinsi di-resample TERPISAH agar ukuran
+# sampel masing-masing tetap (396 dan 154).
+
+boot_selisih_manual <- function(a, b, B = 10000, alpha = 0.05) {
+  theta   <- mean(a) - mean(b)
+  theta_b <- replicate(B, mean(sample(a, length(a), TRUE)) -
+                          mean(sample(b, length(b), TRUE)))
+  list(theta_hat = theta, boot = theta_b, se = sd(theta_b),
+       percentile = unname(quantile(theta_b, c(alpha/2, 1 - alpha/2))),
+       basic = unname(2 * theta - quantile(theta_b, c(1 - alpha/2, alpha/2))))
+}
+
+for (v in c("pm25_concentration_ugm3", "ispu_calculated_index")) {
+  a <- d[[v]][d$province == "Sumatera Selatan"]
+  b <- d[[v]][d$province == "Lampung"]
+  r <- boot_selisih_manual(a, b, B)
+  cat("\n[Manual] Selisih rata-rata", v, "(Sumsel - Lampung)\n")
+  cat(" Selisih:", round(r$theta_hat, 3), "| SE:", round(r$se, 3), "\n")
+  cat(" Percentile:", round(r$percentile, 3), "\n")
+  cat(" Basic     :", round(r$basic, 3), "\n")
+}
+```
+
+
+```{r}
+
+# BOOTSTRAP DENGAN PAKET 'boot' (TERMASUK BCa)
+set.seed(2026)
+stat_mean <- function(data, idx) mean(data[idx])
+
+ci_satu <- function(x, nama) {
+  b  <- boot(x, stat_mean, R = B)
+  ci <- boot.ci(b, conf = 0.95, type = c("norm", "basic", "perc", "bca"))
+  tt <- t.test(x)$conf.int
+  tab <- data.frame(
+    kelompok = nama,
+    metode   = c("CI-t (klasik)", "Normal bootstrap", "Basic bootstrap",
+                 "Percentile bootstrap", "BCa bootstrap"),
+    batas_bawah = c(tt[1], ci$normal[2], ci$basic[4], ci$percent[4], ci$bca[4]),
+    batas_atas  = c(tt[2], ci$normal[3], ci$basic[5], ci$percent[5], ci$bca[5]))
+  tab$lebar <- tab$batas_atas - tab$batas_bawah
+  list(boot = b, tabel = tab)
+}
+
+hasil <- list()
+for (v in c("pm25_concentration_ugm3", "ispu_calculated_index")) {
+  for (p in levels(d$province)) {
+    x <- d[[v]][d$province == p]
+    hasil[[paste(v, p)]] <- ci_satu(x, paste(v, "|", p))
+  }
+}
+
+tabel_ci <- do.call(rbind, lapply(hasil, `[[`, "tabel"))
+rownames(tabel_ci) <- NULL
+tabel_ci[, 3:5] <- round(tabel_ci[, 3:5], 3)
+print(tabel_ci)
+```
+
+```{r}
+# ---- CI selisih rata-rata dengan boot (strata = provinsi) -----------
+set.seed(2026)
+ci_selisih <- function(v) {
+  dd <- data.frame(x = d[[v]], prov = as.character(d$province))
+  stat_diff <- function(data, idx) {
+    s <- data[idx, ]
+    mean(s$x[s$prov == "Sumatera Selatan"]) - mean(s$x[s$prov == "Lampung"])
+  }
+  b  <- boot(dd, stat_diff, R = B, strata = factor(dd$prov))
+  ci <- boot.ci(b, conf = 0.95, type = c("norm", "basic", "perc", "bca"))
+  w  <- t.test(x ~ prov, data = dd)    # Welch (default)
+  tab <- data.frame(
+    variabel = v,
+    metode   = c("Welch t (klasik)", "Normal bootstrap", "Basic bootstrap",
+                 "Percentile bootstrap", "BCa bootstrap"),
+    batas_bawah = c(-w$conf.int[2], ci$normal[2], ci$basic[4],
+                    ci$percent[4], ci$bca[4]),
+    batas_atas  = c(-w$conf.int[1], ci$normal[3], ci$basic[5],
+                    ci$percent[5], ci$bca[5]))
+  # catatan: t.test(x ~ prov) menghitung Lampung - Sumsel, jadi tanda dibalik
+  list(boot = b, tabel = tab, p_welch = w$p.value)
+}
+
+sel_pm25 <- ci_selisih("pm25_concentration_ugm3")
+sel_ispu <- ci_selisih("ispu_calculated_index")
+
+tabel_selisih <- rbind(sel_pm25$tabel, sel_ispu$tabel)
+tabel_selisih[, 3:4] <- round(tabel_selisih[, 3:4], 3)
+cat("\nCI 95% selisih rata-rata (Sumsel - Lampung)\n")
+print(tabel_selisih)
+cat("p-value Welch PM2.5:", sel_pm25$p_welch,
+    "| ISPU:", sel_ispu$p_welch, "\n")
+
+```
+
+## Visualisasi
+
+```{r}
+
+# (1) Distribusi bootstrap rata-rata PM2.5 kedua provinsi
+bt <- bind_rows(
+  data.frame(provinsi = "Sumatera Selatan",
+             mean_boot = hasil[["pm25_concentration_ugm3 Sumatera Selatan"]]$boot$t[, 1]),
+  data.frame(provinsi = "Lampung",
+             mean_boot = hasil[["pm25_concentration_ugm3 Lampung"]]$boot$t[, 1]))
+print(
+  ggplot(bt, aes(mean_boot, fill = provinsi)) +
+    geom_histogram(bins = 50, alpha = .7, position = "identity",
+                   color = "white") +
+    labs(title = "Distribusi Bootstrap Rata-Rata PM2.5",
+         x = "Rata-rata bootstrap", y = "Frekuensi", fill = "Provinsi")
+)
+```
+
+```{r}
+# (2) Distribusi bootstrap selisih rata-rata PM2.5 + CI BCa
+bca_sel <- tabel_selisih[tabel_selisih$variabel == "pm25_concentration_ugm3" &
+                         tabel_selisih$metode == "BCa bootstrap", ]
+print(
+  ggplot(data.frame(selisih = sel_pm25$boot$t[, 1]), aes(selisih)) +
+    geom_histogram(bins = 50, fill = "grey70", color = "white") +
+    geom_vline(xintercept = sel_pm25$boot$t0, linewidth = 1) +
+    geom_vline(xintercept = c(bca_sel$batas_bawah, bca_sel$batas_atas),
+               color = "red", linetype = "dashed", linewidth = 1) +
+    geom_vline(xintercept = 0, color = "blue") +
+    labs(title = "Bootstrap Selisih Rata-Rata PM2.5 (Sumsel - Lampung)",
+         subtitle = "Hitam: selisih sampel | Merah: CI BCa 95% | Biru: 0",
+         x = "Selisih rata-rata", y = "Frekuensi")
+)
+```
+
+```{r}
+# (3) Plot CI per metode untuk PM2.5
+plot_ci <- tabel_ci %>% filter(grepl("pm25", kelompok)) %>%
+  mutate(provinsi = ifelse(grepl("Lampung", kelompok), "Lampung", "Sumatera Selatan"),
+         mid = (batas_bawah + batas_atas) / 2)
+print(
+  ggplot(plot_ci, aes(x = mid, y = metode, color = provinsi)) +
+    geom_errorbar(aes(xmin = batas_bawah, xmax = batas_atas), orientation = "y",
+                  width = .25, position = position_dodge(width = .5)) +
+    geom_point(position = position_dodge(width = .5)) +
+    labs(title = "Perbandingan CI 95% Rata-Rata PM2.5 per Metode",
+         x = expression(PM[2.5]~(mu*g/m^3)), y = NULL, color = "Provinsi")
+)
+```
+
+```{r}
+# SENSITIVITAS: SUMSEL TANPA DATA ASAP KARHUTLA
+set.seed(2026)
+x_tanpa_asap <- d$pm25_concentration_ugm3[d$province == "Sumatera Selatan" &
+                                          !as.logical(d$wildfire_smoke_plume_flag)]
+print(ci_satu(x_tanpa_asap, "PM2.5 | Sumsel tanpa asap")$tabel)
+```
+
+
+## Tabel dan Gambar Tambahan untuk Laporan
+
+```{r}
+#Uji normalitas Shapiro-Wilk
+vars <- c(PM2.5 = "pm25_concentration_ugm3", ISPU = "ispu_calculated_index")
+tabel_shapiro <- do.call(rbind, lapply(names(vars), function(v)
+  do.call(rbind, lapply(levels(d$province), function(p) {
+    s <- shapiro.test(d[[vars[[v]]]][d$province == p])
+    data.frame(variabel = v, provinsi = p,
+               W = round(unname(s$statistic), 3), p_value = signif(s$p.value, 3))
+  }))))
+print(tabel_shapiro)
+```
+
+```{r}
+#Distribusi kategori ISPU per provinsi
+tabel_kategori <- d %>%
+  count(province, ispu_category, .drop = FALSE) %>%
+  group_by(province) %>%
+  mutate(persen = round(100 * n / sum(n), 1)) %>%
+  ungroup()
+print(tabel_kategori)
+
+```
+
+```{r}
+#SE analitik vs SE bootstrap dan bias bootstrap
+tabel_se <- do.call(rbind, lapply(names(hasil), function(k) {
+  b <- hasil[[k]]$boot
+  x <- b$data
+  data.frame(kelompok = k,
+             SE_analitik    = sd(x) / sqrt(length(x)),
+             SE_bootstrap   = sd(b$t[, 1]),
+             bias_bootstrap = mean(b$t[, 1]) - b$t0)
+}))
+tabel_se[, -1] <- round(tabel_se[, -1], 3)
+print(tabel_se)
+
+```
+
+```{r}
+#Analisis sensitivitas rata-rata PM2.5 Sumsel (4 kelompok)
+x_sumsel <- d$pm25_concentration_ugm3[d$province == "Sumatera Selatan"]
+asap     <- as.logical(d$wildfire_smoke_plume_flag[d$province == "Sumatera Selatan"])
+q   <- quantile(x_sumsel, c(.25, .75)); iqr <- q[2] - q[1]
+bukan_outlier <- x_sumsel >= q[1] - 1.5 * iqr & x_sumsel <= q[2] + 1.5 * iqr
+
+ringkas_sens <- function(x, nama) {
+  tab <- ci_satu(x, nama)$tabel     # baris 1 = CI-t, baris 5 = BCa
+  data.frame(kelompok = nama, n = length(x), rata_rata = mean(x),
+             t_bawah = tab$batas_bawah[1],   t_atas = tab$batas_atas[1],
+             bca_bawah = tab$batas_bawah[5], bca_atas = tab$batas_atas[5])
+}
+
+set.seed(2026)
+tabel_sens <- rbind(
+  ringkas_sens(x_sumsel,                  "Semua data"),
+  ringkas_sens(x_sumsel[!asap],           "Tanpa asap karhutla"),
+  ringkas_sens(x_sumsel[asap],            "Dengan asap karhutla"),
+  ringkas_sens(x_sumsel[bukan_outlier],   "Tanpa outlier IQR"))
+tabel_sens[, -(1:2)] <- round(tabel_sens[, -(1:2)], 2)
+print(tabel_sens)
+write_csv(tabel_sens, "hasil_sensitivitas_sumsel.csv")
+```
+
+```{r}
+# Cek penanda asap per provinsi (apakah Lampung juga punya observasi bertanda asap?)
+print(table(d$province, as.logical(d$wildfire_smoke_plume_flag), useNA = "ifany"))
+```
+
+```{r}
+# CI selisih rata-rata: Sumsel TANPA ASAP - Lampung (PM2.5 dan ISPU)
+ci_selisih_xy <- function(a, b, nama) {
+  dd <- data.frame(x = c(a, b), g = rep(c("A", "B"), c(length(a), length(b))))
+  stat_diff <- function(data, idx) {
+    s <- data[idx, ]
+    mean(s$x[s$g == "A"]) - mean(s$x[s$g == "B"])
+  }
+  bt <- boot(dd, stat_diff, R = B, strata = factor(dd$g))
+  ci <- boot.ci(bt, conf = 0.95, type = c("norm", "basic", "perc", "bca"))
+  w  <- t.test(a, b)                 # Welch: a - b
+  data.frame(variabel = nama, selisih = bt$t0,
+             metode = c("Welch t (klasik)", "Normal bootstrap", "Basic bootstrap",
+                        "Percentile bootstrap", "BCa bootstrap"),
+             batas_bawah = c(w$conf.int[1], ci$normal[2], ci$basic[4], ci$percent[4], ci$bca[4]),
+             batas_atas  = c(w$conf.int[2], ci$normal[3], ci$basic[5], ci$percent[5], ci$bca[5]))
+}
+
+set.seed(2026)
+tabel_selisih_tanpa_asap <- do.call(rbind, lapply(
+  c("pm25_concentration_ugm3", "ispu_calculated_index"), function(v) {
+    asap_v <- as.logical(d$wildfire_smoke_plume_flag[d$province == "Sumatera Selatan"])
+    a <- d[[v]][d$province == "Sumatera Selatan"][!asap_v]
+    b <- d[[v]][d$province == "Lampung"]
+    ci_selisih_xy(a, b, v)
+  }))
+kol_angka <- c("selisih", "batas_bawah", "batas_atas")
+tabel_selisih_tanpa_asap[kol_angka] <- round(tabel_selisih_tanpa_asap[kol_angka], 3)
+cat("\nCI 95% selisih rata-rata (Sumsel TANPA asap - Lampung)\n")
+print(tabel_selisih_tanpa_asap)
+write_csv(tabel_selisih_tanpa_asap, "hasil_selisih_tanpa_asap.csv")
+```
+
+```{r}
+#distribusi bootstrap rata-rata (PM2.5 dan ISPU) + CI BCa
+bt_all <- bind_rows(lapply(names(hasil), function(k) {
+  tab <- hasil[[k]]$tabel; bca <- tab[tab$metode == "BCa bootstrap", ]
+  data.frame(variabel  = ifelse(grepl("pm25", k), "PM2.5", "ISPU"),
+             provinsi  = ifelse(grepl("Lampung", k), "Lampung", "Sumatera Selatan"),
+             mean_boot = hasil[[k]]$boot$t[, 1], t0 = hasil[[k]]$boot$t0,
+             lo = bca$batas_bawah, hi = bca$batas_atas)
+}))
+print(
+  ggplot(bt_all, aes(mean_boot, fill = provinsi)) +
+    geom_histogram(bins = 50, color = "white", show.legend = FALSE) +
+    geom_vline(aes(xintercept = t0), linewidth = 0.8) +
+    geom_vline(aes(xintercept = lo), linetype = "dashed") +
+    geom_vline(aes(xintercept = hi), linetype = "dashed") +
+    facet_wrap(variabel ~ provinsi, scales = "free") +
+    labs(title = "Distribusi Bootstrap Rata-Rata",
+         subtitle = "Garis penuh: rata-rata sampel | Putus-putus: CI BCa 95%",
+         x = "Rata-rata bootstrap", y = "Frekuensi")
+)
+```
+
+```{r}
+#perbandingan CI 95% per metode (PM2.5 dan ISPU)
+plot_ci_all <- tabel_ci %>%
+  mutate(variabel = ifelse(grepl("pm25", kelompok), "PM2.5", "ISPU"),
+         provinsi = ifelse(grepl("Lampung", kelompok), "Lampung", "Sumatera Selatan"),
+         mid = (batas_bawah + batas_atas) / 2)
+print(
+  ggplot(plot_ci_all, aes(x = mid, y = metode, color = provinsi)) +
+    geom_linerange(aes(xmin = batas_bawah, xmax = batas_atas), orientation = "y",
+                   position = position_dodge(width = .5)) +
+    geom_point(position = position_dodge(width = .5)) +
+    facet_wrap(~ variabel, scales = "free_x") +
+    labs(title = "Perbandingan CI 95% Rata-Rata per Metode",
+         x = NULL, y = NULL, color = "Provinsi")
+)
+```
+
+```{r}
+# distribusi bootstrap selisih rata-rata (PM2.5 dan ISPU) + CI BCa
+bt_sel <- bind_rows(lapply(list(PM2.5 = sel_pm25, ISPU = sel_ispu), function(s) {
+  bca <- s$tabel[s$tabel$metode == "BCa bootstrap", ]
+  data.frame(selisih = s$boot$t[, 1], t0 = s$boot$t0,
+             lo = bca$batas_bawah, hi = bca$batas_atas)
+}), .id = "variabel")
+print(
+  ggplot(bt_sel, aes(selisih)) +
+    geom_histogram(bins = 50, fill = "grey70", color = "white") +
+    geom_vline(aes(xintercept = t0), linewidth = 1) +
+    geom_vline(aes(xintercept = lo), color = "red", linetype = "dashed") +
+    geom_vline(aes(xintercept = hi), color = "red", linetype = "dashed") +
+    geom_vline(xintercept = 0, color = "blue") +
+    facet_wrap(~ variabel, scales = "free") +
+    labs(title = "Bootstrap Selisih Rata-Rata (Sumsel - Lampung)",
+         subtitle = "Hitam: selisih sampel | Merah: CI BCa 95% | Biru: 0",
+         x = "Selisih rata-rata", y = "Frekuensi")
+)
+```
